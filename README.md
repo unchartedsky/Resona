@@ -2,39 +2,43 @@
 
 Resona is a GPU-accelerated audio resampling and sound modeling engine, built for maximizing audio playback potential across platforms.
 
-### Third-party dependencies
+## Windows Build Requirements (x64)
 
-- [miniaudio](https://github.com/mackron/miniaudio) — Not included.  
-  Please download `miniaudio.h` manually and place it in the root directory.  
-  - ✅ Verified with: **miniaudio v0.11.25**  
-  - 🔍 Version check:  
-    - Open `miniaudio.h` and check the header comment near the top of the file  
-    - Expected format example: `miniaudio - v0.11.25 - 2026-03-04`
+Use Visual Studio 2026 with the **Desktop development with C++** workload, a Windows SDK (10.0), and the MSVC toolset for your configuration.
 
-- **Vulkan SDK** — Required for compute shader execution.  
-  - ✅ Verified with: **Vulkan SDK 1.4.341.1** (Tested on AMD Radeon RX9070)  
-  - ✅ Minimum required: **Vulkan 1.2**  
-  - 🔗 Download: https://vulkan.lunarg.com/  
-  - 🔍 Version check:  
-    - Run `vulkaninfo`  
-    - Or confirm the installed SDK path/version under `C:\VulkanSDK\<version>\`
-  > Make sure your GPU driver supports Vulkan 1.2 or later.  
-  > You can check your system support using `vulkaninfo`.
+| Configuration | MSVC toolset | C++ standard | Vulkan SDK location |
+| --- | --- | --- | --- |
+| Debug x64 | v145 | C++23 | `C:\VulkanSDK\1.4.370.0` in [Resona.vcxproj](Resona.vcxproj) |
+| Release x64 | v145 | C++23 | `$(VULKAN_SDK)` via [Vulkan.props](Vulkan.props) |
 
-## 🧪 Shader Compilation
+- **[miniaudio v0.11.26](https://github.com/mackron/miniaudio)**: Place `miniaudio.h` next to `Resona.sln`. The header is not included in the repository.
+- **[Vulkan SDK 1.4.370.0](https://vulkan.lunarg.com/)**: Set `VULKAN_SDK` to the SDK root. For Debug, update both the include and library paths in the project if you install the SDK elsewhere.
+- **Vulkan 1.2 or later**: The GPU and driver must support this API version at runtime. It is independent of the SDK version.
 
-Resona uses **GLSL compute shaders** compiled to **SPIR-V** using `glslangValidator`.
+### Check Dependencies
 
-### ✳ Required Tool
+Run these commands in PowerShell from the repository root:
 
-- `glslangValidator` — Included in the Vulkan SDK  
-  - Windows: `C:\VulkanSDK\<version>\Bin\glslangValidator.exe`
-
-### 🛠 Compile Example
-
-```bash
-glslangValidator -V nearest.comp -o nearest.spv
+```powershell
+Select-String -Path .\miniaudio.h -Pattern '^miniaudio - v'
+$env:VULKAN_SDK
+vulkaninfo --summary | Select-String 'apiVersion|deviceName'
 ```
+
+Check for `miniaudio - v0.11.26`, the SDK path ending in `1.4.370.0`, and an `apiVersion` of at least `1.2` for the GPU running Resona.
+
+## Build and Run
+
+Open `Resona.sln`, select **x64** and either **Debug** or **Release**, then choose **Build > Build Solution**.
+
+Visual Studio does not compile the GLSL shaders automatically. Run these commands from the repository root before the first launch and after editing the shaders:
+
+```powershell
+& "$env:VULKAN_SDK\Bin\glslangValidator.exe" -V nearest.comp -o nearest.spv
+& "$env:VULKAN_SDK\Bin\glslangValidator.exe" -V linear.comp -o linear.spv
+```
+
+Resona loads the SPIR-V files from the process working directory. Use the repository root as the working directory in Visual Studio, or copy both `.spv` files to the directory you launch `Resona.exe` from.
 
 ## 🔊 Current Audio Pipeline (Windows)
 

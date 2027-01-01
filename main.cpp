@@ -1,7 +1,7 @@
 #define NOMINMAX
 
+#include <atomic>
 #include <csignal>
-#include <cstdio>
 #include <cstdlib>
 
 #define MINIAUDIO_IMPLEMENTATION
@@ -11,33 +11,20 @@
 
 namespace
 {
-AppRuntime *g_appRuntime = nullptr;
-}
+AppRuntime appRuntime;
+static_assert(std::atomic<bool>::is_always_lock_free);
 
-// === Signal Handler ===
-void signal_handler(int signal)
+void signal_handler(int) noexcept
 {
-    if (signal == SIGINT && g_appRuntime)
-    {
-        printf("\n[!] Caught Ctrl+C, shutting down...\n");
-        g_appRuntime->RequestStop();
-    }
+    appRuntime.RequestStop();
 }
+} // namespace
 
 int main()
 {
-    AppRuntime appRuntime;
-    g_appRuntime = &appRuntime;
     std::signal(SIGINT, signal_handler);
-
-    if (!appRuntime.Initialize())
-    {
-        g_appRuntime = nullptr;
-        return EXIT_FAILURE;
-    }
-
-    const int exitCode = appRuntime.Run();
+    const int exitCode = appRuntime.Initialize() ? appRuntime.Run() : EXIT_FAILURE;
+    std::signal(SIGINT, SIG_DFL);
     appRuntime.Shutdown();
-    g_appRuntime = nullptr;
     return exitCode;
 }

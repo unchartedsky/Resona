@@ -39,7 +39,7 @@ class OutputBufferQueue
         }
 
         const uint32_t currentAvailable = availableSamples.load(std::memory_order_acquire);
-        if (currentAvailable + count > capacitySamples)
+        if (count > capacitySamples - currentAvailable)
         {
             return false;
         }
@@ -51,16 +51,11 @@ class OutputBufferQueue
             return false;
         }
 
-        Block &block = blocks[writeIndex];
-        block.data = data;
-        block.sampleCount = count;
-        block.consumedSamples = 0;
-        block.ownerContext = ownerContext;
-        block.ownerToken = ownerToken;
-        block.releaseCallback = releaseCallback;
+        blocks[writeIndex] = {data, count, 0, ownerContext, ownerToken, releaseCallback};
 
-        writeBlock.store(nextWriteIndex, std::memory_order_release);
+        // Account for the samples before publishing the block to the playback thread.
         availableSamples.fetch_add(count, std::memory_order_release);
+        writeBlock.store(nextWriteIndex, std::memory_order_release);
         return true;
     }
 
@@ -82,14 +77,16 @@ class OutputBufferQueue
 
             if (block.consumedSamples == block.sampleCount)
             {
-                if (block.releaseCallback)
-                {
-                    block.releaseCallback(block.ownerContext, block.ownerToken);
-                }
-
-                block = {};
+                // Publish queue space before the producer can reuse the released GPU slot.
+                const auto release = block.releaseCallback;
+                void *owner = block.ownerContext;
+                const uint32_t token = block.ownerToken;
                 readIndex = advance(readIndex);
                 readBlock.store(readIndex, std::memory_order_release);
+                if (release)
+                {
+                    release(owner, token);
+                }
             }
         }
 
@@ -145,15 +142,15 @@ class OutputBufferQueue
 
     uint32_t advance(uint32_t index) const noexcept
     {
-        return static_cast<uint32_t>((index + 1) % blocks.size());
+        return index + 1 == blocks.size() ? 0 : index + 1;
     }
 
     std::vector<Block> blocks;
 
-    alignas(64) std::atomic<uint32_t> writeBlock{0};
-    alignas(64) std::atomic<uint32_t> readBlock{0};
-    alignas(64) std::atomic<uint32_t> availableSamples{0};
+    // Both threads access all three counters. Keep them together, separate from block storage.
+    std::atomic<uint32_t> writeBlock{0};
+    std::atomic<uint32_t> readBlock{0};
+    std::atomic<uint32_t> availableSamples{0};
 
     uint32_t capacitySamples{0};
-}
-;
+};

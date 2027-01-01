@@ -79,11 +79,9 @@ SubmissionPlan SubmissionPlanner::Build(const SubmissionInputs &inputs)
         return plan;
     }
 
-    plan.targetBufferFrames = inputs.outputRingCapacityFrames * inputs.targetBufferPercent / 100;
-
-    if (plan.targetBufferFrames > 0)
+    if (inputs.targetBufferFrames > 0)
     {
-        plan.bufferRatio = static_cast<float>(inputs.outputBufferFrames) / plan.targetBufferFrames;
+        plan.bufferRatio = static_cast<float>(inputs.outputBufferFrames) / inputs.targetBufferFrames;
     }
 
     const uint32_t batchesToSubmit = ComputeBatchesToSubmit(inputs, plan.bufferRatio);

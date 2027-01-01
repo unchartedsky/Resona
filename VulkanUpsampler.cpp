@@ -4,8 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
-#include <stdexcept>
-#include <thread>
+#include <utility>
 #include <vector>
 #include <vulkan/vulkan.h>
 
@@ -17,48 +16,34 @@ static constexpr uint32_t MAX_TAIL_FRAMES = 16;             // Increased from 4 
 static constexpr uint32_t API_VERSION = VK_API_VERSION_1_2; // Support GPUs from ~2017+
 static constexpr float QUEUE_PRIORITY = 1.0f;
 static constexpr const char *APP_NAME = "Resona";
-static constexpr uint64_t FENCE_TIMEOUT = UINT64_MAX;
 } // namespace VulkanConfig
 
 // === Public Interface Implementation ===
 
 bool VulkanUpsampler::initialize(uint32_t inputRate, uint32_t outputRate, uint32_t channels)
 {
-    inRate = inputRate;
-    outRate = outputRate;
+    if (inputRate == 0 || outputRate == 0 || channels != DEFAULT_CHANNELS || instance != VK_NULL_HANDLE)
+    {
+        return false;
+    }
+
     numChannels = channels;
-
-    // Initialize adaptive ratio state
-    adaptiveState.baseRatio = static_cast<float>(outputRate) / static_cast<float>(inputRate);
-    adaptiveState.currentRatio = adaptiveState.baseRatio;
-
-    printf("[*] Ratio INITIALIZED to %.6f (adaptive mode)\n", adaptiveState.baseRatio);
+    baseRatio = static_cast<float>(outputRate) / inputRate;
+    currentRatio.store(baseRatio, std::memory_order_relaxed);
+    previousTail.reserve(VulkanConfig::MAX_TAIL_FRAMES * channels);
 
     if (!initVulkan())
     {
         printf("[!] Vulkan initialization failed\n");
+        cleanupVulkan();
         return false;
     }
 
-    // OPTIMIZED: Much larger initial buffer sizes to avoid reallocation
-    // Allocate for 2048 frames (worst case for miniaudio callbacks)
-    const float ratio = static_cast<float>(outputRate) / inputRate;
-    const uint32_t maxInputFrames = 2048; // Typical max callback size
-    const uint32_t maxInputSamples = maxInputFrames * channels;
-    const uint32_t maxOutputSamples =
-        static_cast<uint32_t>(maxInputFrames * ratio * 1.1f) * channels; // +10% safety margin
-
-    VkDeviceSize inputSize = maxInputSamples * sizeof(float);
-    VkDeviceSize outputSize = maxOutputSamples * sizeof(float);
-
-    auto rollbackInitialization = [this](uint32_t lastSlotIndex) {
-        for (uint32_t j = 0; j <= lastSlotIndex && j < NUM_SLOTS; ++j)
-        {
-            cleanupGpuSlot(slots[j]);
-        }
-
-        cleanupVulkan();
-    };
+    // Preallocate for the fixed batch, its history and the maximum adaptive correction.
+    constexpr uint32_t maxInputFrames = AdaptivePolicy::FixedBatchFrames + VulkanConfig::MAX_TAIL_FRAMES;
+    const VkDeviceSize inputSize = sizeof(float) * maxInputFrames * channels;
+    const auto maxOutputFrames = std::ceil(maxInputFrames * baseRatio * (1.0f + AdaptivePolicy::DriftMaxCorrection));
+    const VkDeviceSize outputSize = sizeof(float) * static_cast<VkDeviceSize>(maxOutputFrames) * channels;
 
     for (uint32_t i = 0; i < NUM_SLOTS; ++i)
     {
@@ -68,48 +53,38 @@ bool VulkanUpsampler::initialize(uint32_t inputRate, uint32_t outputRate, uint32
         if (vkCreateFence(device, &fenceInfo, nullptr, &slots[i].fence) != VK_SUCCESS)
         {
             printf("[!] Failed to create fence for slot %u\n", i);
-            rollbackInitialization(i);
+            shutdown();
             return false;
         }
 
-        // Allocate initial GPU buffers with sufficient size
-        if (!createBuffer(inputSize, slots[i].inputBuffer, slots[i].inputMemory, &slots[i].inputPtr, "slot.input"))
+        if (!ensureBuffers(slots[i], inputSize, outputSize))
         {
-            printf("[!] Failed to create input buffer for slot %u\n", i);
-            rollbackInitialization(i);
+            shutdown();
             return false;
         }
-
-        if (!createBuffer(outputSize, slots[i].outputBuffer, slots[i].outputMemory, &slots[i].outputPtr, "slot.output"))
-        {
-            printf("[!] Failed to create output buffer for slot %u\n", i);
-            rollbackInitialization(i);
-            return false;
-        }
-
-        slots[i].inputBufferSize = inputSize;
-        slots[i].outputBufferSize = outputSize;
-        slots[i].descriptorNeedsUpdate = true;
-        slots[i].initialized = true;
     }
 
     printf("[+] VulkanUpsampler initialized: %uHz -> %uHz (%u channels, %u slots)\n", inputRate, outputRate, channels,
            NUM_SLOTS);
     printf("[+] Initial buffer capacity: input=%u KB, output=%u KB per slot\n", static_cast<uint32_t>(inputSize / 1024),
            static_cast<uint32_t>(outputSize / 1024));
-    printf("[+] Base ratio: %.6f (adaptive ratio enabled)\n", adaptiveState.baseRatio);
+    printf("[+] Base ratio: %.6f (adaptive ratio enabled)\n", baseRatio);
 
     return true;
 }
 
-void VulkanUpsampler::setKernel(ResampleKernel kernel)
+bool VulkanUpsampler::setKernel(ResampleKernel kernel)
 {
     // If kernel hasn't changed and pipeline already exists, skip recreation
     if (kernel == selectedKernel && computePipeline != VK_NULL_HANDLE)
     {
-        return;
+        return true;
     }
 
+    if (!device || getAvailableSlots() != NUM_SLOTS)
+    {
+        return false;
+    }
     selectedKernel = kernel;
 
     // Clean up old shader and pipeline if they exist
@@ -142,23 +117,24 @@ void VulkanUpsampler::setKernel(ResampleKernel kernel)
         break;
     default:
         printf("[!] Unknown resampling kernel selected\n");
-        return;
+        return false;
     }
 
     shaderModule = createShaderModule(filename);
     if (shaderModule == VK_NULL_HANDLE)
     {
         printf("[!] Failed to load shader module: %s\n", filename.c_str());
-        return;
+        return false;
     }
 
     // Create pipeline with new shader
     if (!createPipeline(shaderModule))
     {
         printf("[!] Failed to create compute pipeline\n");
+        cleanupPipeline();
         vkDestroyShaderModule(device, shaderModule, nullptr);
         shaderModule = VK_NULL_HANDLE;
-        return;
+        return false;
     }
 
     // Recreate descriptor sets for all slots with new pipeline
@@ -173,39 +149,40 @@ void VulkanUpsampler::setKernel(ResampleKernel kernel)
             cleanupPipeline();
             vkDestroyShaderModule(device, shaderModule, nullptr);
             shaderModule = VK_NULL_HANDLE;
-            return;
+            return false;
         }
     }
 
     printf("[+] Pipeline ready (%s kernel)\n", filename.c_str());
+    return true;
+}
+
+VulkanUpsampler::~VulkanUpsampler()
+{
+    shutdown();
 }
 
 void VulkanUpsampler::shutdown()
 {
-    // Wait for all in-flight GPU work to complete before cleanup
-    if (device != VK_NULL_HANDLE)
+    if (!instance)
     {
-        for (uint32_t i = 0; i < NUM_SLOTS; ++i)
-        {
-            if (slots[i].inFlight && slots[i].fence != VK_NULL_HANDLE)
-            {
-                vkWaitForFences(device, 1, &slots[i].fence, VK_TRUE, VulkanConfig::FENCE_TIMEOUT);
-                slots[i].inFlight = false;
-            }
-        }
-
-        // Clean up all slots
-        for (uint32_t i = 0; i < NUM_SLOTS; ++i)
-        {
-            if (slots[i].initialized)
-            {
-                cleanupGpuSlot(slots[i]);
-            }
-        }
+        return;
     }
 
-    cleanupPipeline();
+    if (device)
+    {
+        // The worker and playback have stopped. Only submitted GPU work can still own buffers.
+        vkDeviceWaitIdle(device);
+        cleanupPipeline();
+        for (auto &slot : slots)
+        {
+            cleanupGpuSlot(slot);
+        }
+    }
     cleanupVulkan();
+    previousTail.clear();
+    pendingHead = pendingCount = currentSlotIndex = 0;
+    resetAdaptiveTarget();
 
     printf("[+] VulkanUpsampler shutdown complete\n");
 }
@@ -251,19 +228,21 @@ bool VulkanUpsampler::createInstance()
 bool VulkanUpsampler::selectPhysicalDevice()
 {
     uint32_t deviceCount = 0;
-    vkEnumeratePhysicalDevices(instance, &deviceCount, nullptr);
-
-    if (deviceCount == 0)
+    if (vkEnumeratePhysicalDevices(instance, &deviceCount, nullptr) != VK_SUCCESS || deviceCount == 0)
     {
         printf("[!] No Vulkan-compatible GPUs found\n");
         return false;
     }
 
     std::vector<VkPhysicalDevice> devices(deviceCount);
-    vkEnumeratePhysicalDevices(instance, &deviceCount, devices.data());
+    if (vkEnumeratePhysicalDevices(instance, &deviceCount, devices.data()) != VK_SUCCESS || deviceCount == 0)
+    {
+        return false;
+    }
 
     // Select first suitable device (could be improved with device scoring)
-    physicalDevice = devices[0];
+    physicalDevice = devices.front();
+    vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memoryProperties);
 
     VkPhysicalDeviceProperties deviceProps;
     vkGetPhysicalDeviceProperties(physicalDevice, &deviceProps);
@@ -289,21 +268,15 @@ bool VulkanUpsampler::createLogicalDevice()
     std::vector<VkQueueFamilyProperties> queueFamilies(queueFamilyCount);
     vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &queueFamilyCount, queueFamilies.data());
 
-    int computeQueueFamily = -1;
-    for (uint32_t i = 0; i < queueFamilies.size(); ++i)
-    {
-        if (queueFamilies[i].queueFlags & VK_QUEUE_COMPUTE_BIT)
-        {
-            computeQueueFamily = i;
-            break;
-        }
-    }
-
-    if (computeQueueFamily == -1)
+    const auto family = std::ranges::find_if(queueFamilies, [](const auto &props) {
+        return (props.queueFlags & VK_QUEUE_COMPUTE_BIT) != 0;
+    });
+    if (family == queueFamilies.end())
     {
         printf("[!] No compute-capable queue family found\n");
         return false;
     }
+    computeQueueFamily = static_cast<uint32_t>(family - queueFamilies.begin());
 
     // Create logical device
     VkDeviceQueueCreateInfo queueCreateInfo{};
@@ -329,23 +302,6 @@ bool VulkanUpsampler::createLogicalDevice()
 
 bool VulkanUpsampler::createCommandObjects()
 {
-    // Get queue family index for command pool
-    uint32_t queueFamilyCount = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &queueFamilyCount, nullptr);
-
-    std::vector<VkQueueFamilyProperties> queueFamilies(queueFamilyCount);
-    vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &queueFamilyCount, queueFamilies.data());
-
-    uint32_t computeQueueFamily = 0;
-    for (uint32_t i = 0; i < queueFamilies.size(); ++i)
-    {
-        if (queueFamilies[i].queueFlags & VK_QUEUE_COMPUTE_BIT)
-        {
-            computeQueueFamily = i;
-            break;
-        }
-    }
-
     // Create command pool with proper flags for command buffer reset
     VkCommandPoolCreateInfo poolInfo{};
     poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -390,17 +346,24 @@ VkShaderModule VulkanUpsampler::createShaderModule(const std::string &filename)
         return VK_NULL_HANDLE;
     }
 
-    const size_t fileSize = static_cast<size_t>(file.tellg());
-    std::vector<char> buffer(fileSize);
+    const std::streamoff fileSize = file.tellg();
+    if (fileSize <= 0 || fileSize % sizeof(uint32_t) != 0)
+    {
+        printf("[!] Invalid SPIR-V file size: %s\n", filename.c_str());
+        return VK_NULL_HANDLE;
+    }
 
+    std::vector<uint32_t> words(static_cast<size_t>(fileSize) / sizeof(uint32_t));
     file.seekg(0);
-    file.read(buffer.data(), fileSize);
-    file.close();
+    if (!file.read(reinterpret_cast<char *>(words.data()), fileSize))
+    {
+        printf("[!] Failed to read shader: %s\n", filename.c_str());
+        return VK_NULL_HANDLE;
+    }
 
-    VkShaderModuleCreateInfo createInfo{};
-    createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    createInfo.codeSize = buffer.size();
-    createInfo.pCode = reinterpret_cast<const uint32_t *>(buffer.data());
+    VkShaderModuleCreateInfo createInfo{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    createInfo.codeSize = static_cast<size_t>(fileSize);
+    createInfo.pCode = words.data();
 
     VkShaderModule module;
     if (vkCreateShaderModule(device, &createInfo, nullptr, &module) != VK_SUCCESS)
@@ -413,48 +376,25 @@ VkShaderModule VulkanUpsampler::createShaderModule(const std::string &filename)
     return module;
 }
 
-bool VulkanUpsampler::createBuffers(uint32_t inputFrames, uint32_t slotIndex)
+bool VulkanUpsampler::ensureBuffers(GpuSlot &slot, VkDeviceSize inputBytes, VkDeviceSize outputBytes)
 {
-    if (slotIndex >= NUM_SLOTS)
-    {
-        printf("[!] Invalid slot index: %u\n", slotIndex);
-        return false;
-    }
-
-    GpuSlot &slot = slots[slotIndex];
-
-    const float ratio = static_cast<float>(outRate) / inRate;
-    const uint32_t totalInputSamples = inputFrames * numChannels;
-    const uint32_t totalOutputSamples = static_cast<uint32_t>(inputFrames * ratio) * numChannels;
-
-    const VkDeviceSize requiredInputSize = sizeof(float) * totalInputSamples;
-    const VkDeviceSize requiredOutputSize = sizeof(float) * totalOutputSamples;
-
-    // Check if resize needed for this slot
-    bool needsResize = false;
-    if (requiredInputSize > slot.inputBufferSize)
-    {
-        slot.inputBufferSize = requiredInputSize;
-        needsResize = true;
-    }
-    if (requiredOutputSize > slot.outputBufferSize)
-    {
-        slot.outputBufferSize = requiredOutputSize;
-        needsResize = true;
-    }
-
-    if (!needsResize)
+    if (inputBytes <= slot.inputBufferSize && outputBytes <= slot.outputBufferSize)
     {
         return true;
     }
 
-    // Recreate buffers for this slot
+    inputBytes = std::max(inputBytes, slot.inputBufferSize);
+    outputBytes = std::max(outputBytes, slot.outputBufferSize);
     cleanupSlotBuffers(slot);
-    if (!createBuffer(slot.inputBufferSize, slot.inputBuffer, slot.inputMemory, &slot.inputPtr, "input"))
+    if (!createBuffer(inputBytes, slot.inputBuffer, slot.inputMemory, &slot.inputPtr, "input") ||
+        !createBuffer(outputBytes, slot.outputBuffer, slot.outputMemory, &slot.outputPtr, "output"))
+    {
+        cleanupSlotBuffers(slot);
         return false;
-    if (!createBuffer(slot.outputBufferSize, slot.outputBuffer, slot.outputMemory, &slot.outputPtr, "output"))
-        return false;
+    }
 
+    slot.inputBufferSize = inputBytes;
+    slot.outputBufferSize = outputBytes;
     slot.descriptorNeedsUpdate = true;
     return true;
 }
@@ -478,149 +418,41 @@ bool VulkanUpsampler::createBuffer(VkDeviceSize size, VkBuffer &buffer, VkDevice
     VkMemoryRequirements memRequirements;
     vkGetBufferMemoryRequirements(device, buffer, &memRequirements);
 
-    VkPhysicalDeviceMemoryProperties memProps;
-    vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProps);
+    const auto typeIndex = findMemoryType(memRequirements.memoryTypeBits);
+    if (!typeIndex)
+    {
+        printf("[!] No coherent host-visible memory for %s buffer\n", label);
+        return false;
+    }
 
-    VkMemoryAllocateInfo allocInfo{};
-    allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    // ensureBuffers owns all partial allocations and cleans them up together on failure.
+    VkMemoryAllocateInfo allocInfo{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     allocInfo.allocationSize = memRequirements.size;
-
-    // Try memory types in priority order:
-    // 1. DEVICE_LOCAL + HOST_VISIBLE (ReBAR) - Best performance
-    // 2. HOST_VISIBLE + HOST_CACHED - Good performance
-    // 3. HOST_VISIBLE + HOST_COHERENT - Fallback
-
-    const std::string labelStr(label);
-    const bool isInputBuffer = labelStr.find("input") != std::string::npos;
-    const bool isOutputBuffer = labelStr.find("output") != std::string::npos;
-
-    uint32_t memoryTypeIndex;
-
-    try
+    allocInfo.memoryTypeIndex = *typeIndex;
+    if (vkAllocateMemory(device, &allocInfo, nullptr, &memory) != VK_SUCCESS ||
+        vkBindBufferMemory(device, buffer, memory, 0) != VK_SUCCESS ||
+        vkMapMemory(device, memory, 0, size, 0, mappedPtr) != VK_SUCCESS)
     {
-        memoryTypeIndex = findMemoryType(memRequirements.memoryTypeBits, BUFFER_MEMORY_PROPS_REBAR);
-        if (isInputBuffer)
-        {
-            printf("[+] Using ReBAR memory (DEVICE_LOCAL + HOST_VISIBLE) for %s\n", label);
-        }
-    }
-    catch (const std::runtime_error &)
-    {
-        // ReBAR not available, try cached memory
-        try
-        {
-            memoryTypeIndex = findMemoryType(memRequirements.memoryTypeBits, BUFFER_MEMORY_PROPS);
-        }
-        catch (const std::runtime_error &)
-        {
-            // Fallback to non-cached
-            try
-            {
-                memoryTypeIndex = findMemoryType(memRequirements.memoryTypeBits, BUFFER_MEMORY_PROPS_FALLBACK);
-                if (isInputBuffer)
-                {
-                    printf("[*] Using fallback memory for %s (ReBAR/cached not available)\n", label);
-                }
-            }
-            catch (const std::runtime_error &e)
-            {
-                printf("[!] %s for %s buffer\n", e.what(), label);
-                vkDestroyBuffer(device, buffer, nullptr);
-                return false;
-            }
-        }
-    }
-
-    allocInfo.memoryTypeIndex = memoryTypeIndex;
-
-    // Store memory properties for flush/invalidate operations
-    if (isInputBuffer)
-    {
-        inputMemoryProperties = memProps.memoryTypes[memoryTypeIndex].propertyFlags;
-    }
-    else if (isOutputBuffer)
-    {
-        outputMemoryProperties = memProps.memoryTypes[memoryTypeIndex].propertyFlags;
-    }
-
-    if (vkAllocateMemory(device, &allocInfo, nullptr, &memory) != VK_SUCCESS)
-    {
-        printf("[!] Failed to allocate memory for %s buffer\n", label);
-        vkDestroyBuffer(device, buffer, nullptr);
+        printf("[!] Failed to allocate, bind or map %s memory\n", label);
         return false;
     }
-
-    if (vkBindBufferMemory(device, buffer, memory, 0) != VK_SUCCESS)
-    {
-        printf("[!] Failed to bind memory for %s buffer\n", label);
-        vkFreeMemory(device, memory, nullptr);
-        vkDestroyBuffer(device, buffer, nullptr);
-        return false;
-    }
-
-    if (vkMapMemory(device, memory, 0, size, 0, mappedPtr) != VK_SUCCESS)
-    {
-        printf("[!] Failed to map %s memory\n", label);
-        vkFreeMemory(device, memory, nullptr);
-        vkDestroyBuffer(device, buffer, nullptr);
-        return false;
-    }
-
     return true;
 }
 
-uint32_t VulkanUpsampler::findMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags properties) const
+std::optional<uint32_t> VulkanUpsampler::findMemoryType(uint32_t typeFilter) const
 {
-    VkPhysicalDeviceMemoryProperties memProps;
-    vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProps);
-
-    for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i)
+    // All candidates are host coherent, so mapped reads/writes need no invalidate/flush.
+    for (const auto flags : {BUFFER_MEMORY_PROPS_REBAR, BUFFER_MEMORY_PROPS, BUFFER_MEMORY_PROPS_FALLBACK})
     {
-        if ((typeFilter & (1 << i)) && (memProps.memoryTypes[i].propertyFlags & properties) == properties)
+        for (uint32_t i = 0; i < memoryProperties.memoryTypeCount; ++i)
         {
-            return i;
+            if ((typeFilter & (1u << i)) && (memoryProperties.memoryTypes[i].propertyFlags & flags) == flags)
+            {
+                return i;
+            }
         }
     }
-
-    throw std::runtime_error("Failed to find suitable memory type");
-}
-
-bool VulkanUpsampler::uploadInputToGPU(const float *input, uint32_t totalSamples, uint32_t slotIndex)
-{
-    if (slotIndex >= NUM_SLOTS)
-    {
-        printf("[!] Invalid slot index: %u\n", slotIndex);
-        return false;
-    }
-
-    GpuSlot &slot = slots[slotIndex];
-
-    if (!slot.inputPtr) [[unlikely]]
-    {
-        printf("[!] Input memory not mapped for slot %u\n", slotIndex);
-        return false;
-    }
-
-    const VkDeviceSize size = sizeof(float) * totalSamples;
-    std::memcpy(slot.inputPtr, input, size);
-
-    // Flush if non-coherent
-    if (!(inputMemoryProperties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
-    {
-        VkMappedMemoryRange flushRange{};
-        flushRange.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-        flushRange.memory = slot.inputMemory;
-        flushRange.offset = 0;
-        flushRange.size = size;
-
-        if (vkFlushMappedMemoryRanges(device, 1, &flushRange) != VK_SUCCESS)
-        {
-            printf("[!] Failed to flush input memory for slot %u\n", slotIndex);
-            return false;
-        }
-    }
-
-    return true;
+    return std::nullopt;
 }
 
 bool VulkanUpsampler::createPipeline(VkShaderModule shader)
@@ -767,34 +599,6 @@ bool VulkanUpsampler::dispatch(uint32_t inSamples, uint32_t outSamples, uint32_t
 
     GpuSlot &slot = slots[slotIndex];
 
-    // Ensure slot is not in-flight
-    {
-        std::lock_guard<std::mutex> lock(slot.stateMutex);
-        if (slot.inFlight)
-        {
-            printf("[!] Slot %u still in-flight\n", slotIndex);
-            return false;
-        }
-    }
-
-    // Wait for fence if it was previously used (should be signaled already)
-    if (slot.fence != VK_NULL_HANDLE)
-    {
-        VkResult fenceStatus = vkGetFenceStatus(device, slot.fence);
-        if (fenceStatus == VK_NOT_READY)
-        {
-            printf("[!] Slot %u fence not ready (should not happen)\n", slotIndex);
-            return false;
-        }
-
-        // Reset fence for reuse
-        if (vkResetFences(device, 1, &slot.fence) != VK_SUCCESS)
-        {
-            printf("[!] Failed to reset fence for slot %u\n", slotIndex);
-            return false;
-        }
-    }
-
     // Reset command buffer
     if (vkResetCommandBuffer(slot.commandBuffer, 0) != VK_SUCCESS)
     {
@@ -828,39 +632,16 @@ bool VulkanUpsampler::dispatch(uint32_t inSamples, uint32_t outSamples, uint32_t
     vkCmdPushConstants(slot.commandBuffer, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushConstants),
                        &push);
 
-    // OPTIMIZED: Only input barrier, and only if using non-coherent memory
-    // For coherent memory (typical case), barriers are not needed at all
-    if (!(inputMemoryProperties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
-    {
-        VkBufferMemoryBarrier inputBarrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-        inputBarrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
-        inputBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        inputBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        inputBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        inputBarrier.buffer = slot.inputBuffer;
-        inputBarrier.offset = 0;
-        inputBarrier.size = sizeof(float) * inSamples;
-
-        vkCmdPipelineBarrier(slot.commandBuffer, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
-                             nullptr, 1, &inputBarrier, 0, nullptr);
-    }
-
     // Dispatch compute work
     const uint32_t groupCount = (outSamples + VulkanConfig::WORKGROUP_SIZE - 1) / VulkanConfig::WORKGROUP_SIZE;
     vkCmdDispatch(slot.commandBuffer, groupCount, 1, 1);
 
-    // OPTIMIZED: No explicit output pipeline barrier.
-    // Synchronization contract for slot.outputBuffer / slot.outputPtr:
-    // 1. GPU completion is observed ONLY via slot.fence for this submission.
-    // 2. CPU access to slot.outputPtr must happen only after that fence is signaled.
-    // 3. For non-coherent memory, CPU access must also be preceded by
-    //    vkInvalidateMappedMemoryRanges() on the written range.
-    // 4. Under the current design, slot.outputPtr is read only from poll(),
-    //    tryPollAll(), and the zero-copy callback path, all of which first
-    //    confirm fence completion and perform invalidate when required.
-    // If any future code path reads slot.outputPtr without that fence/invalidate
-    // contract, this optimization becomes invalid and an explicit output barrier
-    // or stricter access encapsulation should be restored.
+    // The fence signals completion; this dependency makes shader writes visible to host reads.
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(slot.commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 1, &barrier, 0, nullptr, 0, nullptr);
 
     // End command buffer
     if (vkEndCommandBuffer(slot.commandBuffer) != VK_SUCCESS)
@@ -875,485 +656,145 @@ bool VulkanUpsampler::dispatch(uint32_t inSamples, uint32_t outSamples, uint32_t
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &slot.commandBuffer;
 
-    if (vkQueueSubmit(computeQueue, 1, &submit, slot.fence) != VK_SUCCESS)
+    if (vkResetFences(device, 1, &slot.fence) != VK_SUCCESS ||
+        vkQueueSubmit(computeQueue, 1, &submit, slot.fence) != VK_SUCCESS)
     {
         printf("[!] Failed to submit compute work for slot %u\n", slotIndex);
         return false;
     }
 
-    // Mark slot as in-flight
-    {
-        std::lock_guard<std::mutex> lock(slot.stateMutex);
-        slot.inFlight = true;
-    }
     return true;
 }
-
-bool VulkanUpsampler::enqueue(const float *input, uint32_t inputFrames)
-{
-    if (shaderModule == VK_NULL_HANDLE)
-    {
-        return false;
-    }
-
-    if (computePipeline == VK_NULL_HANDLE)
-    {
-        printf("[!] Pipeline not initialized\n");
-        return false;
-    }
-
-    // Find available slot
-    int slotIndex = findAvailableSlot();
-    if (slotIndex < 0)
-    {
-        // All slots busy
-        return false;
-    }
-
-    GpuSlot &slot = slots[slotIndex];
-
-    {
-        std::lock_guard<std::mutex> lock(slot.stateMutex);
-        if (!slot.initialized)
-        {
-            return false;
-        }
-    }
-
-    // Use adaptive ratio if enabled
-    const float ratio = getCurrentRatio();
-    const uint32_t inSamples = inputFrames * numChannels;
-
-    // Combine tail from previous frame with current input
-    const size_t tailSize = previousTail.size();
-    if (tailSize > UINT32_MAX || inSamples > UINT32_MAX - tailSize)
-    {
-        return false;
-    }
-
-    // OPTIMIZED: Use temporary vector for combined input (tail + current)
-    std::vector<float> combinedInput;
-    combinedInput.reserve(tailSize + inSamples);
-    combinedInput.insert(combinedInput.end(), previousTail.begin(), previousTail.end());
-    combinedInput.insert(combinedInput.end(), input, input + inSamples);
-
-    const uint32_t fullInSamples = static_cast<uint32_t>(combinedInput.size());
-    const uint32_t fullInFrames = fullInSamples / numChannels;
-    const uint32_t outFrames = static_cast<uint32_t>(fullInFrames * ratio);
-    const uint32_t outSamples = outFrames * numChannels;
-
-    // Calculate skip offset to remove tail's contribution from output
-    const uint32_t skipOffset =
-        static_cast<uint32_t>((static_cast<float>(tailSize) / numChannels) * ratio) * numChannels;
-
-    if (!createBuffers(fullInFrames, slotIndex))
-    {
-        return false;
-    }
-
-    if (slot.descriptorSet == VK_NULL_HANDLE || slot.descriptorNeedsUpdate)
-    {
-        if (!createDescriptorSet(slotIndex))
-        {
-            return false;
-        }
-    }
-
-    if (!uploadInputToGPU(combinedInput.data(), fullInSamples, slotIndex))
-    {
-        return false;
-    }
-
-    if (!dispatch(fullInSamples, outSamples, slotIndex))
-    {
-        return false;
-    }
-
-    // Track submission order
-    uint64_t sequenceId = nextSequenceId++;
-    {
-        std::lock_guard<std::mutex> lock(slot.stateMutex);
-        slot.sequenceId = sequenceId;
-        slot.expectedOutSamples = outSamples;
-        slot.skipOffset = skipOffset;
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(pendingQueueMutex);
-        pendingQueue.push({static_cast<uint32_t>(slotIndex), sequenceId});
-    }
-
-    // Update round-robin index
-    currentSlotIndex = (slotIndex + 1) % NUM_SLOTS;
-
-    updateTailBuffer(input, inSamples);
-
-    return true;
-}
-
-// === Asynchronous API Implementation ===
 
 uint64_t VulkanUpsampler::processAsync(const float *input, uint32_t inputFrames, CompletionCallback callback)
 {
-    // Check if shader is loaded - silently fail during early initialization
-    if (shaderModule == VK_NULL_HANDLE) [[unlikely]]
+    if (!computePipeline || !input || inputFrames == 0 || pendingCount == NUM_SLOTS)
     {
         return 0;
     }
 
-    if (!enqueue(input, inputFrames))
+    const auto index = findAvailableSlot();
+    if (!index)
     {
-        // Silently fail - this is normal during initialization or when slots are busy
         return 0;
     }
 
-    // Get the most recently submitted work
-    PendingWork work{};
-    bool hasPendingWork = false;
+    const uint32_t tailSamples = static_cast<uint32_t>(previousTail.size());
+    if (inputFrames > (UINT32_MAX - tailSamples) / numChannels)
     {
-        std::lock_guard<std::mutex> lock(pendingQueueMutex);
-        if (!pendingQueue.empty())
-        {
-            work = pendingQueue.back();
-            hasPendingWork = true;
-        }
+        return 0;
+    }
+    const uint32_t inSamples = inputFrames * numChannels;
+    const uint32_t fullInSamples = tailSamples + inSamples;
+    const float ratio = getCurrentRatio();
+    const float frameCount = (fullInSamples / numChannels) * ratio;
+    if (frameCount < 1.0f || frameCount >= static_cast<float>(UINT32_MAX / numChannels))
+    {
+        return 0;
+    }
+    const uint32_t outSamples = static_cast<uint32_t>(frameCount) * numChannels;
+    const uint32_t skip = static_cast<uint32_t>((tailSamples / numChannels) * ratio) * numChannels;
+
+    auto &slot = slots[*index];
+    if (!ensureBuffers(slot, sizeof(float) * fullInSamples, sizeof(float) * outSamples) ||
+        (slot.descriptorNeedsUpdate && !createDescriptorSet(*index)))
+    {
+        return 0;
     }
 
-    if (hasPendingWork)
+    // Copy directly to mapped storage. The caller can reuse its input as soon as we return.
+    auto *mapped = static_cast<float *>(slot.inputPtr);
+    if (tailSamples != 0)
     {
-        GpuSlot &slot = slots[work.slotIndex];
-
-        // Store callback for later invocation
-        if (callback)
-        {
-            std::lock_guard<std::mutex> lock(slot.stateMutex);
-            slot.callback = callback;
-        }
-
-        return work.sequenceId;
+        std::memcpy(mapped, previousTail.data(), sizeof(float) * tailSamples);
+    }
+    std::memcpy(mapped + tailSamples, input, sizeof(float) * inSamples);
+    if (!dispatch(fullInSamples, outSamples, *index))
+    {
+        return 0;
     }
 
-    return 0;
+    slot.expectedOutSamples = outSamples;
+    slot.skipOffset = skip;
+    slot.callback = std::move(callback);
+    slot.inFlight.store(true, std::memory_order_release);
+    pendingSlots[(pendingHead + pendingCount) % NUM_SLOTS] = *index;
+    ++pendingCount;
+    currentSlotIndex = (*index + 1) % NUM_SLOTS;
+    updateTailBuffer(input, inSamples);
+    return nextSequenceId++;
 }
 
-size_t VulkanUpsampler::tryPollAll()
+std::optional<size_t> VulkanUpsampler::tryPollAll()
 {
     size_t completedCount = 0;
-
-    // Check all pending works (FIFO order)
-    while (true)
+    while (pendingCount > 0)
     {
-        PendingWork work{};
+        const uint32_t index = pendingSlots[pendingHead];
+        auto &slot = slots[index];
+        const VkResult status = vkGetFenceStatus(device, slot.fence);
+        if (status == VK_NOT_READY)
         {
-            std::lock_guard<std::mutex> lock(pendingQueueMutex);
-            if (pendingQueue.empty())
-            {
-                break;
-            }
-            work = pendingQueue.front();
+            break; // Keep playback in submission order.
         }
 
-        const uint32_t slotIndex = work.slotIndex;
-        GpuSlot &slot = slots[slotIndex];
-
+        pendingHead = (pendingHead + 1) % NUM_SLOTS;
+        --pendingCount;
+        auto callback = std::move(slot.callback);
+        if (status != VK_SUCCESS)
         {
-            std::lock_guard<std::mutex> lock(slot.stateMutex);
-            if (!slot.inFlight)
-            {
-                // Already processed
-                std::lock_guard<std::mutex> queueLock(pendingQueueMutex);
-                if (!pendingQueue.empty())
-                {
-                    pendingQueue.pop();
-                }
-                continue;
-            }
+            printf("[!] Fence status error for slot %u: %d\n", index, status);
+            releaseCompletedSlot(index);
+            return std::nullopt;
         }
 
-        // Non-blocking check
-        VkResult fenceStatus = vkGetFenceStatus(device, slot.fence);
-
-        if (fenceStatus == VK_NOT_READY)
-        {
-            // Still processing - stop checking (maintain FIFO order)
-            break;
-        }
-
-        if (fenceStatus != VK_SUCCESS)
-        {
-            printf("[!] Fence status error for slot %u: %d\n", slotIndex, fenceStatus);
-
-            // Clear slot state and continue
-            {
-                std::lock_guard<std::mutex> lock(slot.stateMutex);
-                slot.inFlight = false;
-                slot.sequenceId = 0;
-                slot.expectedOutSamples = 0;
-                slot.skipOffset = 0;
-                slot.callback = nullptr;
-            }
-
-            std::lock_guard<std::mutex> lock(pendingQueueMutex);
-            if (!pendingQueue.empty())
-            {
-                pendingQueue.pop();
-            }
-            continue;
-        }
-
-        // ZERO-COPY OPTIMIZATION: Work completed - process directly from GPU memory.
-        // IMPORTANT: This path is only valid because fenceStatus was checked above
-        // and confirmed as VK_SUCCESS for this slot before any CPU read occurs.
-        uint32_t total = 0;
-        uint32_t skipOffset = 0;
-        std::function<void(const float *, uint32_t, uint32_t)> callback;
-        {
-            std::lock_guard<std::mutex> lock(slot.stateMutex);
-            total = slot.expectedOutSamples;
-            skipOffset = slot.skipOffset;
-            callback = slot.callback;
-        }
-
-        if (!slot.outputPtr) [[unlikely]]
-        {
-            printf("[!] Output memory not mapped for slot %u\n", slotIndex);
-
-            {
-                std::lock_guard<std::mutex> lock(slot.stateMutex);
-                slot.inFlight = false;
-                slot.sequenceId = 0;
-                slot.expectedOutSamples = 0;
-                slot.skipOffset = 0;
-                slot.callback = nullptr;
-            }
-
-                std::lock_guard<std::mutex> lock(pendingQueueMutex);
-                if (!pendingQueue.empty())
-                {
-                    pendingQueue.pop();
-                }
-            continue;
-        }
-
-        // OPTIMIZED: Only invalidate if memory is non-coherent.
-        // For the zero-copy callback path, fence completion + invalidate (when
-        // required) is the full synchronization contract before exposing
-        // slot.outputPtr to CPU code.
-        if (!(outputMemoryProperties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
-        {
-            VkMappedMemoryRange range{};
-            range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-            range.memory = slot.outputMemory;
-            range.offset = 0;
-            range.size = sizeof(float) * total;
-
-            if (vkInvalidateMappedMemoryRanges(device, 1, &range) != VK_SUCCESS)
-            {
-                printf("[!] Failed to invalidate output memory for slot %u\n", slotIndex);
-
-                {
-                    std::lock_guard<std::mutex> lock(slot.stateMutex);
-                    slot.inFlight = false;
-                    slot.sequenceId = 0;
-                    slot.expectedOutSamples = 0;
-                    slot.skipOffset = 0;
-                    slot.callback = nullptr;
-                }
-
-            std::lock_guard<std::mutex> lock(pendingQueueMutex);
-            if (!pendingQueue.empty())
-            {
-                pendingQueue.pop();
-            }
-                continue;
-            }
-        }
-
-        // Apply skip offset validation
-        if (skipOffset > total)
-        {
-            printf("[!] Skip offset %u exceeds total output %u for slot %u\n", skipOffset, total, slotIndex);
-
-            {
-                std::lock_guard<std::mutex> lock(slot.stateMutex);
-                slot.inFlight = false;
-                slot.sequenceId = 0;
-                slot.expectedOutSamples = 0;
-                slot.skipOffset = 0;
-                slot.callback = nullptr;
-            }
-
-            pendingQueue.pop();
-            continue;
-        }
-
-        const uint32_t copySamples = total - skipOffset;
-        const uint32_t outputFrames = copySamples / numChannels;
-
-        // ZERO-COPY: Invoke callback directly with GPU memory pointer (offset applied).
-        // The callback must treat this pointer as valid only for the duration of
-        // the callback and must not assume any access before fence completion.
         if (callback)
         {
-            const float *outputPtr = static_cast<const float *>(slot.outputPtr) + skipOffset;
-            callback(outputPtr, outputFrames, slotIndex);
+            const auto *output = static_cast<const float *>(slot.outputPtr) + slot.skipOffset;
+            const uint32_t frames = (slot.expectedOutSamples - slot.skipOffset) / numChannels;
+            callback(output, frames, index);
         }
-
-        if (!callback)
+        else
         {
-            releaseCompletedSlot(slotIndex);
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(pendingQueueMutex);
-            if (!pendingQueue.empty())
-            {
-                pendingQueue.pop();
-            }
+            releaseCompletedSlot(index);
         }
         ++completedCount;
     }
-
     return completedCount;
 }
 
 void VulkanUpsampler::releaseCompletedSlot(uint32_t slotIndex)
 {
-    if (slotIndex >= NUM_SLOTS)
+    if (slotIndex < NUM_SLOTS)
     {
-        return;
+        slots[slotIndex].inFlight.store(false, std::memory_order_release);
     }
-
-    GpuSlot &slot = slots[slotIndex];
-
-    std::lock_guard<std::mutex> lock(slot.stateMutex);
-    slot.inFlight = false;
-    slot.sequenceId = 0;
-    slot.expectedOutSamples = 0;
-    slot.skipOffset = 0;
-    slot.callback = nullptr;
 }
 
 size_t VulkanUpsampler::getAvailableSlots() const
 {
-    size_t available = 0;
-    for (uint32_t i = 0; i < NUM_SLOTS; ++i)
-    {
-        std::lock_guard<std::mutex> lock(slots[i].stateMutex);
-        if (!slots[i].inFlight)
-        {
-            ++available;
-        }
-    }
-    return available;
+    return std::ranges::count_if(slots, [](const auto &slot) {
+        return !slot.inFlight.load(std::memory_order_relaxed);
+    });
 }
 
-bool VulkanUpsampler::downloadOutputFromGPU(float *output, uint32_t totalSamples, uint32_t slotIndex)
-{
-    if (slotIndex >= NUM_SLOTS)
-    {
-        printf("[!] Invalid slot index: %u\n", slotIndex);
-        return false;
-    }
-
-    GpuSlot &slot = slots[slotIndex];
-
-    if (!slot.outputPtr) [[unlikely]]
-    {
-        printf("[!] Output memory not mapped for slot %u\n", slotIndex);
-        return false;
-    }
-
-    // OPTIMIZED: Only invalidate if memory is non-coherent
-    // For coherent memory (typical case), fence wait is sufficient
-    if (!(outputMemoryProperties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
-    {
-        VkMappedMemoryRange range{};
-        range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-        range.memory = slot.outputMemory;
-        range.offset = 0;
-        range.size = sizeof(float) * totalSamples;
-
-        if (vkInvalidateMappedMemoryRanges(device, 1, &range) != VK_SUCCESS)
-        {
-            printf("[!] Failed to invalidate output memory for slot %u\n", slotIndex);
-            return false;
-        }
-    }
-    // For coherent memory, the fence wait already ensures visibility
-
-    std::memcpy(output, slot.outputPtr, sizeof(float) * totalSamples);
-    return true;
-}
-
-// === Utility Functions ===
 void VulkanUpsampler::updateTailBuffer(const float *input, uint32_t inSamples)
 {
-    const uint32_t tailStoreSamples = VulkanConfig::MAX_TAIL_FRAMES * numChannels;
-
-    if (inSamples >= tailStoreSamples)
-    {
-        previousTail.assign(input + inSamples - tailStoreSamples, input + inSamples);
-    }
-    else
-    {
-        previousTail.assign(input, input + inSamples);
-    }
+    const uint32_t count = std::min(inSamples, VulkanConfig::MAX_TAIL_FRAMES * numChannels);
+    previousTail.assign(input + (inSamples - count), input + inSamples);
 }
 
-int VulkanUpsampler::findAvailableSlot()
+std::optional<uint32_t> VulkanUpsampler::findAvailableSlot() const
 {
-    // First pass: Try round-robin from currentSlotIndex to find a slot not in flight
     for (uint32_t i = 0; i < NUM_SLOTS; ++i)
     {
-        const uint32_t slotIndex = (currentSlotIndex + i) % NUM_SLOTS;
+        const uint32_t index = (currentSlotIndex + i) % NUM_SLOTS;
+        if (!slots[index].inFlight.load(std::memory_order_acquire))
         {
-            std::lock_guard<std::mutex> lock(slots[slotIndex].stateMutex);
-            if (!slots[slotIndex].inFlight)
-            {
-                return static_cast<int>(slotIndex);
-            }
+            return index;
         }
     }
-
-    // Second pass: All slots marked in-flight - only reclaim work that does not
-    // have a completion callback keeping the slot alive for deferred consumption.
-    for (uint32_t i = 0; i < NUM_SLOTS; ++i)
-    {
-        const uint32_t slotIndex = (currentSlotIndex + i) % NUM_SLOTS;
-        GpuSlot &slot = slots[slotIndex];
-
-        bool inFlight = false;
-        {
-            std::lock_guard<std::mutex> lock(slot.stateMutex);
-            inFlight = slot.inFlight;
-        }
-
-        if (slot.fence != VK_NULL_HANDLE && inFlight)
-        {
-            VkResult status = vkGetFenceStatus(device, slot.fence);
-            if (status == VK_SUCCESS)
-            {
-                bool hasCallback = false;
-                {
-                    std::lock_guard<std::mutex> lock(slot.stateMutex);
-                    hasCallback = static_cast<bool>(slot.callback);
-                }
-
-                if (hasCallback)
-                {
-                    continue;
-                }
-
-                releaseCompletedSlot(slotIndex);
-
-                // Return this slot immediately for reuse
-                return static_cast<int>(slotIndex);
-            }
-        }
-    }
-
-    return -1; // All slots genuinely busy (GPU still processing)
+    return std::nullopt;
 }
 
 void VulkanUpsampler::cleanupPipeline()
@@ -1425,43 +866,15 @@ void VulkanUpsampler::cleanupGpuSlot(GpuSlot &cleanupSlot)
         cleanupSlot.fence = VK_NULL_HANDLE;
     }
 
-    if (cleanupSlot.inputPtr)
-    {
-        vkUnmapMemory(device, cleanupSlot.inputMemory);
-        cleanupSlot.inputPtr = nullptr;
-    }
-    if (cleanupSlot.inputBuffer != VK_NULL_HANDLE)
-    {
-        vkDestroyBuffer(device, cleanupSlot.inputBuffer, nullptr);
-        cleanupSlot.inputBuffer = VK_NULL_HANDLE;
-    }
-    if (cleanupSlot.inputMemory != VK_NULL_HANDLE)
-    {
-        vkFreeMemory(device, cleanupSlot.inputMemory, nullptr);
-        cleanupSlot.inputMemory = VK_NULL_HANDLE;
-    }
-
-    if (cleanupSlot.outputPtr)
-    {
-        vkUnmapMemory(device, cleanupSlot.outputMemory);
-        cleanupSlot.outputPtr = nullptr;
-    }
-    if (cleanupSlot.outputBuffer != VK_NULL_HANDLE)
-    {
-        vkDestroyBuffer(device, cleanupSlot.outputBuffer, nullptr);
-        cleanupSlot.outputBuffer = VK_NULL_HANDLE;
-    }
-    if (cleanupSlot.outputMemory != VK_NULL_HANDLE)
-    {
-        vkFreeMemory(device, cleanupSlot.outputMemory, nullptr);
-        cleanupSlot.outputMemory = VK_NULL_HANDLE;
-    }
-
-    cleanupSlot.initialized = false;
+    cleanupSlotBuffers(cleanupSlot);
+    cleanupSlot.callback = nullptr;
+    cleanupSlot.inFlight.store(false, std::memory_order_relaxed);
 }
 
 void VulkanUpsampler::cleanupSlotBuffers(GpuSlot &slotRef)
 {
+    slotRef.inputBufferSize = 0;
+    slotRef.outputBufferSize = 0;
     if (slotRef.inputPtr)
     {
         vkUnmapMemory(device, slotRef.inputMemory);
@@ -1497,69 +910,29 @@ void VulkanUpsampler::cleanupSlotBuffers(GpuSlot &slotRef)
 
 // === Adaptive Frame Generation Implementation ===
 
-void VulkanUpsampler::updateAdaptiveParams(uint32_t outputBufferLevel, uint32_t targetBufferLevel)
+void VulkanUpsampler::updateAdaptiveParams(uint32_t outputBufferLevel, uint32_t target)
 {
-    // Capture initial buffer level once for reference (used by batch size adjustment)
-    if (!adaptiveState.initialLevelCaptured && outputBufferLevel > 0)
+    const float pressure = target ? static_cast<float>(outputBufferLevel) / target : 1.0f;
+    float targetRatio = baseRatio;
+    const float delta = pressure - 1.0f;
+    if (std::abs(delta) > AdaptivePolicy::DriftDeadbandRatioDelta)
     {
-        adaptiveState.initialBufferLevel = outputBufferLevel;
-        adaptiveState.initialLevelCaptured = true;
-        printf("[+] Captured initial buffer level: %u frames\n", outputBufferLevel);
+        const float correction = std::clamp(delta, -1.0f, 1.0f) * AdaptivePolicy::DriftMaxCorrection;
+        targetRatio = baseRatio * (1.0f - correction);
     }
 
-    // Use captured initial level for pressure calculation if available
-    const uint32_t effectiveTarget =
-        adaptiveState.initialLevelCaptured ? adaptiveState.initialBufferLevel : targetBufferLevel;
-
-    adaptiveState.targetBufferLevel = effectiveTarget;
-
-    // Calculate target-relative fill ratio.
-    if (effectiveTarget > 0)
-    {
-        adaptiveState.bufferPressure = static_cast<float>(outputBufferLevel) / effectiveTarget;
-    }
-    else
-    {
-        adaptiveState.bufferPressure = 1.0f;
-    }
-
-    // Update batch size based on pressure (this is the only adaptive mechanism now)
-    // updateAdaptiveBatchSize(); // DISABLED: Using fixed batch size
-
-    // === ADAPTIVE RATIO ADJUSTMENT ===
-    // Strategy:
-    // - Use a very small signed drift correction around the captured target level.
-    //   This compensates for DAC / driver clock mismatches without causing large
-    //   audible pitch or speed changes.
-    // - Keep a deadband near target so small fluctuations do not modulate ratio.
-    // - Smooth ratio changes over time to avoid abrupt transitions.
-    float targetRatio = adaptiveState.baseRatio;
-    const float ratioDeltaFromTarget = adaptiveState.bufferPressure - 1.0f;
-    if (std::abs(ratioDeltaFromTarget) > AdaptivePolicy::DriftDeadbandRatioDelta)
-    {
-        const float signedError = std::clamp(ratioDeltaFromTarget, -1.0f, 1.0f);
-        const float correction = signedError * AdaptivePolicy::DriftMaxCorrection;
-        targetRatio = adaptiveState.baseRatio * (1.0f - correction);
-    }
-
-    adaptiveState.currentRatio =
-        adaptiveState.currentRatio * (1.0f - AdaptivePolicy::DriftSmoothingFactor) +
-        targetRatio * AdaptivePolicy::DriftSmoothingFactor;
-
-    // Enable adaptive mode
-    adaptiveEnabled.store(true, std::memory_order_release);
+    constexpr float weight = AdaptivePolicy::DriftSmoothingFactor;
+    currentRatio.store(getCurrentRatio() * (1.0f - weight) + targetRatio * weight, std::memory_order_relaxed);
 }
-
-// === NEW: Adaptive Ratio Adjustment Implementation ===
 
 float VulkanUpsampler::getCurrentRatio() const
 {
-    return adaptiveState.currentRatio;
+    return currentRatio.load(std::memory_order_relaxed);
 }
 
 uint32_t VulkanUpsampler::getTargetBufferLevel() const
 {
-    return adaptiveState.targetBufferLevel;
+    return targetBufferLevel.load(std::memory_order_relaxed);
 }
 
 GpuUpsamplerRuntimeStatus VulkanUpsampler::getRuntimeStatus() const
@@ -1573,10 +946,7 @@ GpuUpsamplerRuntimeStatus VulkanUpsampler::getRuntimeStatus() const
     return status;
 }
 
-void VulkanUpsampler::resetAdaptiveTarget()
+void VulkanUpsampler::resetAdaptiveTarget(uint32_t frames)
 {
-    // Reset the captured flag to force a new capture on the next update loop
-    adaptiveState.initialLevelCaptured = false;
-    printf("[+] Adaptive target reset for startup calibration\n");
+    targetBufferLevel.store(frames, std::memory_order_relaxed);
 }
-

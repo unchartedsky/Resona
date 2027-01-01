@@ -15,6 +15,8 @@ struct AudioCallbackContext
     OutputBufferQueue *outputQueue = nullptr;
 
     std::atomic<uint64_t> *capturedInputFrames = nullptr;
+    std::atomic<uint64_t> *rejectedInputFrames = nullptr;
+    std::atomic<uint64_t> *overwrittenInputFrames = nullptr;
     std::atomic<uint64_t> *playedOutputFrames = nullptr;
     std::atomic<uint64_t> *zeroFillEvents = nullptr;
     std::atomic<uint64_t> *zeroFillSamples = nullptr;

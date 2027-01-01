@@ -11,7 +11,7 @@ struct SubmissionInputs
     uint32_t batchFrames = 0;
     uint32_t expectedOutputFramesPerBatch = 0;
     uint32_t idleSleepMs = 0;
-    uint32_t targetBufferPercent = 0;
+    uint32_t targetBufferFrames = 0;
     uint32_t maxSubmittedBatches = 0;
     float submitCriticalThreshold = 0.0f;
     float submitLowThreshold = 0.0f;
@@ -21,7 +21,6 @@ struct SubmissionInputs
 
 struct SubmissionPlan
 {
-    uint32_t targetBufferFrames = 0;
     float bufferRatio = 0.0f;
     uint32_t batchesToSubmit = 0;
     uint32_t sleepMs = 0;

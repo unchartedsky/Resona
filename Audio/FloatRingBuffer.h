@@ -2,24 +2,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <vector>
 
-// Compiler-specific prefetch intrinsics
-#if defined(_MSC_VER)
-#include <intrin.h>
-#define RESONA_PREFETCH_READ(addr) _mm_prefetch((const char *)(addr), _MM_HINT_T0)
-#define RESONA_PREFETCH_WRITE(addr) _mm_prefetch((const char *)(addr), _MM_HINT_T0)
-#elif defined(__GNUC__) || defined(__clang__)
-#define RESONA_PREFETCH_READ(addr) __builtin_prefetch((addr), 0, 3)
-#define RESONA_PREFETCH_WRITE(addr) __builtin_prefetch((addr), 1, 3)
-#else
-#define RESONA_PREFETCH_READ(addr) ((void)0)
-#define RESONA_PREFETCH_WRITE(addr) ((void)0)
-#endif
-
+// One capture producer and one GPU consumer.
 class FloatRingBuffer
 {
   public:
@@ -27,52 +16,47 @@ class FloatRingBuffer
     {
         buffer.resize(totalSamples);
         size = totalSamples;
-        sizeMask = 0;
-        useFastModulo = false;
+        sizeMask = std::has_single_bit(size) ? size - 1 : 0;
         writePos.store(0, std::memory_order_relaxed);
         readPos.store(0, std::memory_order_relaxed);
-
-        const bool isPowerOf2 = (size & (size - 1)) == 0;
-        if (!isPowerOf2)
-        {
-            printf("[!] Warning: Ring buffer size is not power of 2, performance may be suboptimal\n");
-        }
-        else
-        {
-            sizeMask = size - 1;
-            useFastModulo = true;
-            printf("[+] Ring buffer using fast power-of-2 modulo optimization\n");
-        }
 
         printf("[+] Ring buffer initialized: %u samples (%.1f KB)\n", size, (size * sizeof(float)) / 1024.0f);
     }
 
-    void push(const float *data, uint32_t count) noexcept
+    struct PushResult
     {
-        if (count > size) [[unlikely]]
+        uint32_t acceptedSamples;
+        uint32_t overwrittenSamples;
+    };
+
+    PushResult push(const float *data, uint32_t count) noexcept
+    {
+        if (count == 0 || count > size) [[unlikely]]
         {
-            printf("[!] Push count exceeds buffer size\n");
-            return;
+            return {};
         }
 
-        const uint64_t readIdx = readPos.load(std::memory_order_acquire);
+        uint32_t overwritten = 0;
         const uint64_t writeIdx = writePos.load(std::memory_order_relaxed);
-        const uint64_t currentAvailable = writeIdx - readIdx;
-
-        if (currentAvailable + count > size)
+        const uint64_t nextWrite = writeIdx + count;
+        if (nextWrite - readPos.load(std::memory_order_acquire) > size) [[unlikely]]
         {
-            const uint64_t samplesToDiscard = (currentAvailable + count) - size;
-            readPos.store(readIdx + samplesToDiscard, std::memory_order_release);
+            // Never overwrite a range while pop is copying it. Drop this block rather than wait.
+            if (reading.test_and_set(std::memory_order_acquire))
+            {
+                return {};
+            }
+            const uint64_t oldest = nextWrite - size;
+            const uint64_t currentRead = readPos.load(std::memory_order_relaxed);
+            if (currentRead < oldest)
+            {
+                overwritten = static_cast<uint32_t>(oldest - currentRead);
+                readPos.store(oldest, std::memory_order_release);
+            }
+            reading.clear(std::memory_order_release);
         }
 
-        const uint32_t writeOffset =
-            useFastModulo ? static_cast<uint32_t>(writeIdx & sizeMask) : static_cast<uint32_t>(writeIdx % size);
-
-        if (count > 64)
-        {
-            RESONA_PREFETCH_WRITE(&buffer[writeOffset]);
-        }
-
+        const uint32_t writeOffset = offset(writeIdx);
         const uint32_t endSpace = size - writeOffset;
         if (count <= endSpace)
         {
@@ -85,28 +69,26 @@ class FloatRingBuffer
         }
 
         writePos.store(writeIdx + count, std::memory_order_release);
+        return {count, overwritten};
     }
 
     uint32_t pop(float *out, uint32_t count) noexcept
     {
-        const uint64_t readIdx = readPos.load(std::memory_order_relaxed);
-        const uint64_t writeIdx = writePos.load(std::memory_order_acquire);
-        const uint64_t available = std::min<uint64_t>(writeIdx - readIdx, size);
-        const uint32_t toRead = static_cast<uint32_t>(std::min<uint64_t>(count, available));
-
-        if (toRead == 0) [[unlikely]]
+        if (reading.test_and_set(std::memory_order_acquire)) [[unlikely]]
         {
             return 0;
         }
 
-        const uint32_t readOffset =
-            useFastModulo ? static_cast<uint32_t>(readIdx & sizeMask) : static_cast<uint32_t>(readIdx % size);
-
-        if (toRead > 64)
+        const uint64_t readIdx = readPos.load(std::memory_order_relaxed);
+        const uint64_t writeIdx = writePos.load(std::memory_order_acquire);
+        const auto toRead = static_cast<uint32_t>(std::min<uint64_t>(count, writeIdx - readIdx));
+        if (toRead == 0) [[unlikely]]
         {
-            RESONA_PREFETCH_READ(&buffer[readOffset]);
+            reading.clear(std::memory_order_release);
+            return 0;
         }
 
+        const uint32_t readOffset = offset(readIdx);
         const uint32_t endSpace = size - readOffset;
         if (toRead <= endSpace)
         {
@@ -119,6 +101,7 @@ class FloatRingBuffer
         }
 
         readPos.store(readIdx + toRead, std::memory_order_release);
+        reading.clear(std::memory_order_release);
         return toRead;
     }
 
@@ -130,6 +113,11 @@ class FloatRingBuffer
     }
 
   private:
+    uint32_t offset(uint64_t index) const noexcept
+    {
+        return static_cast<uint32_t>(sizeMask ? index & sizeMask : index % size);
+    }
+
     std::vector<float> buffer;
 
 #ifdef _MSC_VER
@@ -144,5 +132,5 @@ class FloatRingBuffer
 
     uint32_t size{0};
     uint32_t sizeMask{0};
-    bool useFastModulo{false};
+    std::atomic_flag reading{};
 };

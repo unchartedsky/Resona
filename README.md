@@ -56,8 +56,8 @@ Application (e.g. Spotify) → VB-CABLE → Resona → DAC
 
 Resona currently uses a startup calibration model for output buffer control.
 
-- On startup, the runtime captures the initial output buffer level and uses it as the adaptive baseline.
-- A fixed **15%** bootstrap target is kept only as a safety fallback until startup calibration is established.
+- At startup and after an underrun, Resona samples the output buffer once when prebuffering completes, before starting playback.
+- The submission planner and drift controller use a **15%** bootstrap target until that measurement is available. Both then use the measured frame count.
 - After startup, drift handling is intended to follow observed device behavior rather than force a permanent fixed setpoint.
 - Playback restarts or diagnostic flows may explicitly reinitialize the pressure/target state.
 
@@ -69,7 +69,7 @@ The live status line is intended to help diagnose underruns, drift behavior, and
 
 Example shape:
 
-`Out:160417(15%-15238) Min:120000 GPU:2/10 Ratio:8.707962(+0.005%) Target:95% ZF:0 159s`
+`Out:160417(15%-15238) Min:120000 GPU:36/48 Ratio:8.707962(+0.005%) Target:95% ZF:0 InDrop:0 159s`
 
 Field meanings:
 
@@ -78,7 +78,7 @@ Field meanings:
   - The percentage in parentheses is the current fill ratio versus total output ring capacity.
   - The signed value in parentheses is the recent output buffer change rate.
 - `Min`
-  - Lowest observed output buffer level seen during the current session.
+  - Lowest observed output buffer level since the last prebuffer.
   - This is usually more important than average fill level when diagnosing audible glitches.
 - `GPU`
   - Busy GPU processing slots versus total available slots.
@@ -88,12 +88,16 @@ Field meanings:
 - `Target`
   - Current output buffer level relative to the adaptive target/baseline.
 - `ZF`
-  - Zero-fill event count.
+  - Zero-fill event count since the last prebuffer.
   - A zero-fill event means playback requested samples that were not ready, so the remaining region was filled with silence.
+- `InDrop`
+  - Total input frames lost at the capture ring, including across playback restarts.
+  - The session summary separates rejected new frames from overwritten old frames. Accepted frames include those later overwritten.
+  - GPU submission errors are reported separately, not counted as capture drops.
 
 When diagnosing playback quality, prioritize these signals in this order:
 
-1. `ZF` increasing
+1. `ZF` or `InDrop` increasing
 2. `Min` trending too low
 3. `Ratio` drifting persistently in one direction for a specific DAC
 
@@ -103,7 +107,7 @@ When diagnosing playback quality, prioritize these signals in this order:
 - If the remaining output margin drops below the configured minimum threshold, the runtime marks an underrun condition.
 - `AppRuntime` owns recovery orchestration: it reacts to the underrun signal, requests playback restart through `AudioDeviceManager`, resets recovery telemetry, and triggers adaptive target recalibration.
 - `AudioDeviceManager` remains responsible only for device lifecycle operations such as playback restart.
-- `VulkanUpsampler` remains responsible for adaptive target reset/recalibration when the runtime requests it.
+- A failed GPU submission is retried with the same audio, up to three attempts in total. Persistent failure, a fence error, a rejected output block or a failed playback restart ends the session with a nonzero exit code.
 
 This behavior is intentionally conservative and is meant to keep the audio I/O path predictable while drift tuning continues.
 

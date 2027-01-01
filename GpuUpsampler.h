@@ -29,11 +29,10 @@ public:
 
     /// @brief Sets the active resampling kernel.
     /// @param kernel  The resample algorithm to use.
-    virtual void setKernel(ResampleKernel kernel) = 0;
+    [[nodiscard]] virtual bool setKernel(ResampleKernel kernel) = 0;
 
-    /// @brief Reset any adaptive target/baseline capture used for runtime recalibration.
-    /// Default implementation is a no-op for backends without adaptive target state.
-    virtual void resetAdaptiveTarget() {}
+    /// @brief Set the measured prebuffer baseline, or use the bootstrap target when zero.
+    virtual void resetAdaptiveTarget(uint32_t /*frames*/ = 0) {}
 
     /// @brief Return runtime status used by orchestration/status reporting.
     /// Default implementation reports an empty status for backends that do not expose these metrics.

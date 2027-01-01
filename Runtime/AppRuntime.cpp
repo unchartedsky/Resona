@@ -18,102 +18,75 @@ AppRuntime::AppRuntime()
 void AppRuntime::resetRecoveryTelemetry(uint32_t initialMinOutputFrames)
 {
     underrun.store(false, std::memory_order_relaxed);
-    restartRequested.store(false, std::memory_order_relaxed);
-    restartInProgress.store(false, std::memory_order_relaxed);
     zeroFillEvents.store(0, std::memory_order_relaxed);
     zeroFillSamples.store(0, std::memory_order_relaxed);
     minObservedOutputFrames.store(initialMinOutputFrames, std::memory_order_relaxed);
 }
 
-void AppRuntime::recalibrateAdaptiveTarget(const char *reason)
-{
-    if (!upsampler)
-    {
-        return;
-    }
-
-    if (reason && reason[0] != '\0')
-    {
-        printf("[*] Recalibrating adaptive target after %s\n", reason);
-    }
-
-    upsampler->resetAdaptiveTarget();
-}
-
 bool AppRuntime::recoverPlaybackAfterUnderrun()
 {
-    if (!deviceManager)
-    {
-        return false;
-    }
-
-    if (!deviceManager->stopPlayback())
-    {
-        return false;
-    }
-
-    waitForOutputPrebuffer();
-
-    const uint32_t currentOutputFrames = outputQueue.available() / AudioConfig::CHANNELS;
-    resetRecoveryTelemetry(currentOutputFrames);
-    recalibrateAdaptiveTarget("playback restart");
-    return deviceManager->startPlayback();
+    return deviceManager->stopPlayback() && preparePlayback() && deviceManager->startPlayback();
 }
 
-void AppRuntime::waitForOutputPrebuffer() const
+bool AppRuntime::preparePlayback()
 {
+    upsampler->resetAdaptiveTarget();
     const uint32_t targetFrames = AudioConfig::PREBUFFER_FRAMES;
     const uint32_t safetyMargin = targetFrames / 20;
     const uint32_t safeTargetFrames = targetFrames + safetyMargin;
 
     printf("[*] Waiting for prebuffer (target: %u frames + %u margin)...\n", targetFrames, safetyMargin);
 
-    while (outputQueue.available() / AudioConfig::CHANNELS < safeTargetFrames)
+    while (running.load(std::memory_order_acquire) && !gpuProcessor.hasFailed())
     {
         const uint32_t currentFrames = outputQueue.available() / AudioConfig::CHANNELS;
+        if (currentFrames >= safeTargetFrames)
+        {
+            // Snapshot once, before the first playback callback can drain the queue.
+            resetRecoveryTelemetry(currentFrames);
+            upsampler->resetAdaptiveTarget(currentFrames);
+            printf("\n[+] Prebuffer complete (filled: %u frames)                    \n", currentFrames);
+            return true;
+        }
         printf("    Progress: %u/%u frames (%.1f%%)     \r", currentFrames, safeTargetFrames,
                (currentFrames * 100.0f) / safeTargetFrames);
         fflush(stdout);
         std::this_thread::sleep_for(std::chrono::milliseconds(AudioConfig::SLEEP_INTERVAL_MS));
     }
-
-    printf("\n[+] Prebuffer complete (filled: %u frames)                    \n",
-           outputQueue.available() / AudioConfig::CHANNELS);
+    return false;
 }
 
-void AppRuntime::runMainLoop()
+int AppRuntime::runMainLoop()
 {
-    auto lastStatusTime = std::chrono::steady_clock::now();
-    auto startTime = std::chrono::steady_clock::now();
+    int exitCode = EXIT_SUCCESS;
+    const auto startTime = std::chrono::steady_clock::now();
+    auto lastStatusTime = startTime;
     uint32_t lastOutputBufferLevel = 0;
 
     while (running)
     {
+        if (gpuProcessor.hasFailed())
+        {
+            printf("\n[!] GPU processing stopped unexpectedly\n");
+            RequestStop();
+            exitCode = EXIT_FAILURE;
+            break;
+        }
         if (underrun.exchange(false))
         {
             printf("\r%*s\r", 120, "");
             printf("[!] Underrun detected. Re-buffering...\n");
 
-            restartRequested.store(true, std::memory_order_release);
-        }
-
-        if (restartRequested.load(std::memory_order_acquire) &&
-            !restartInProgress.exchange(true, std::memory_order_acq_rel))
-        {
-            restartRequested.store(false, std::memory_order_release);
-
-            if (recoverPlaybackAfterUnderrun())
+            if (!recoverPlaybackAfterUnderrun())
             {
-                printf("[+] Playback resumed after underrun\n");
-                restartInProgress.store(false, std::memory_order_release);
-            }
-            else
-            {
-                printf("[!] Failed to restart playback after underrun\n");
-                running.store(false, std::memory_order_release);
-                restartInProgress.store(false, std::memory_order_release);
+                if (running.exchange(false))
+                {
+                    exitCode = EXIT_FAILURE;
+                    printf("[!] Failed to restart playback after underrun\n");
+                }
                 break;
             }
+            printf("[+] Playback resumed after underrun\n");
         }
 
         auto now = std::chrono::steady_clock::now();
@@ -122,7 +95,7 @@ void AppRuntime::runMainLoop()
         if (elapsedMs >= 500)
         {
             const uint32_t outputBufferFrames = outputQueue.available() / AudioConfig::CHANNELS;
-            const GpuUpsamplerRuntimeStatus upsamplerStatus = upsampler ? upsampler->getRuntimeStatus() : GpuUpsamplerRuntimeStatus{};
+            const auto upsamplerStatus = upsampler->getRuntimeStatus();
 
             const int32_t outputBufferDelta =
                 static_cast<int32_t>(outputBufferFrames) - static_cast<int32_t>(lastOutputBufferLevel);
@@ -155,6 +128,8 @@ void AppRuntime::runMainLoop()
                 minOutputFrames == UINT32_MAX ? outputBufferFrames : minOutputFrames;
             statusSnapshot.zeroFillEvents = zeroFillEvents.load(std::memory_order_relaxed);
             statusSnapshot.zeroFillSamples = zeroFillSamples.load(std::memory_order_relaxed);
+            statusSnapshot.droppedInputFrames = rejectedInputFrames.load(std::memory_order_relaxed) +
+                                                overwrittenInputFrames.load(std::memory_order_relaxed);
             statusSnapshot.totalElapsedSeconds = totalElapsed;
             StatusReporter::PrintStatusLine(statusSnapshot);
 
@@ -176,6 +151,8 @@ void AppRuntime::runMainLoop()
     SessionStatistics sessionStatistics{};
     sessionStatistics.totalElapsedSeconds = totalElapsed;
     sessionStatistics.totalCapturedFrames = totalCaptured;
+    sessionStatistics.rejectedInputFrames = rejectedInputFrames.load(std::memory_order_relaxed);
+    sessionStatistics.overwrittenInputFrames = overwrittenInputFrames.load(std::memory_order_relaxed);
     sessionStatistics.totalProcessedFrames = totalProcessed;
     sessionStatistics.totalPlayedFrames = totalPlayed;
     sessionStatistics.minObservedOutputFrames =
@@ -183,6 +160,7 @@ void AppRuntime::runMainLoop()
     sessionStatistics.zeroFillEvents = zeroFillEvents.load(std::memory_order_relaxed);
     sessionStatistics.zeroFillSamples = zeroFillSamples.load(std::memory_order_relaxed);
     StatusReporter::PrintSessionStatistics(sessionStatistics);
+    return exitCode;
 }
 
 bool AppRuntime::Initialize()
@@ -196,29 +174,25 @@ bool AppRuntime::Initialize()
         return false;
     }
 
-    upsampler->setKernel(ResampleKernel::Nearest);
+    if (!upsampler->setKernel(ResampleKernel::Nearest))
+    {
+        return false;
+    }
 
     printf("[*] Initializing dual ring buffers...\n");
     inputRing.init(AudioConfig::INPUT_RING_BUFFER_FRAMES * AudioConfig::CHANNELS);
     outputQueue.init(AudioConfig::OUTPUT_RING_BUFFER_FRAMES * AudioConfig::CHANNELS, VulkanUpsampler::NUM_SLOTS);
     resetRecoveryTelemetry(AudioConfig::OUTPUT_RING_BUFFER_FRAMES);
 
-    gpuProcessingContext.gpuReady = &gpuReady;
-    gpuProcessingContext.upsampler = static_cast<VulkanUpsampler *>(upsampler.get());
+    gpuProcessingContext.upsampler = upsampler.get();
     gpuProcessingContext.inputRing = &inputRing;
     gpuProcessingContext.outputQueue = &outputQueue;
     gpuProcessingContext.processedInputFrames = &processedInputFrames;
-    gpuProcessingContext.processedOutputFrames = &processedOutputFrames;
     gpuProcessingContext.inputSampleRate = AudioConfig::INPUT_SAMPLE_RATE;
     gpuProcessingContext.outputSampleRate = AudioConfig::OUTPUT_SAMPLE_RATE;
     gpuProcessingContext.channels = AudioConfig::CHANNELS;
     gpuProcessingContext.outputRingCapacityFrames = AudioConfig::OUTPUT_RING_BUFFER_FRAMES;
     gpuProcessingContext.idleSleepMs = AudioConfig::GPU_THREAD_SLEEP_MS;
-
-    gpuReady.store(true, std::memory_order_release);
-
-    printf("[*] Starting GPU processing thread...\n");
-    gpuProcessor.start();
 
     printf("[*] Initializing audio devices...\n");
     audioCallbackContext.running = &running;
@@ -226,6 +200,8 @@ bool AppRuntime::Initialize()
     audioCallbackContext.inputRing = &inputRing;
     audioCallbackContext.outputQueue = &outputQueue;
     audioCallbackContext.capturedInputFrames = &capturedInputFrames;
+    audioCallbackContext.rejectedInputFrames = &rejectedInputFrames;
+    audioCallbackContext.overwrittenInputFrames = &overwrittenInputFrames;
     audioCallbackContext.playedOutputFrames = &playedOutputFrames;
     audioCallbackContext.zeroFillEvents = &zeroFillEvents;
     audioCallbackContext.zeroFillSamples = &zeroFillSamples;
@@ -236,36 +212,16 @@ bool AppRuntime::Initialize()
     deviceManager = std::make_unique<AudioDeviceManager>(&audioCallbackContext);
     if (!deviceManager->initializeCapture() || !deviceManager->initializePlayback())
     {
-        gpuReady.store(false, std::memory_order_release);
-        gpuProcessor.stop();
-        deviceManager.reset();
-        upsampler.reset();
         return false;
     }
 
-    if (!deviceManager->startCapture())
+    printf("[*] Starting GPU processing thread...\n");
+    gpuProcessor.start();
+    if (!deviceManager->startCapture() || !preparePlayback() || !deviceManager->startPlayback())
     {
-        gpuReady.store(false, std::memory_order_release);
-        gpuProcessor.stop();
-        deviceManager.reset();
-        upsampler.reset();
+        Shutdown();
         return false;
     }
-
-    waitForOutputPrebuffer();
-    resetRecoveryTelemetry(outputQueue.available() / AudioConfig::CHANNELS);
-
-    if (!deviceManager->startPlayback())
-    {
-        gpuReady.store(false, std::memory_order_release);
-        gpuProcessor.stop();
-        deviceManager->stopDevices();
-        deviceManager.reset();
-        upsampler.reset();
-        return false;
-    }
-
-    recalibrateAdaptiveTarget("startup prebuffer");
 
     printf("[+] Real-time GPU upsampler started (%u -> %uHz)\n", AudioConfig::INPUT_SAMPLE_RATE,
            AudioConfig::OUTPUT_SAMPLE_RATE);
@@ -283,18 +239,17 @@ int AppRuntime::Run()
         return EXIT_FAILURE;
     }
 
-    runMainLoop();
-    return EXIT_SUCCESS;
+    return runMainLoop();
 }
 
-void AppRuntime::RequestStop()
+void AppRuntime::RequestStop() noexcept
 {
     running.store(false, std::memory_order_release);
 }
 
 void AppRuntime::Shutdown()
 {
-    if (!initialized)
+    if (!upsampler && !deviceManager)
     {
         return;
     }
@@ -302,24 +257,14 @@ void AppRuntime::Shutdown()
     printf("[*] Initiating shutdown sequence...\n");
 
     running.store(false, std::memory_order_release);
-    gpuReady.store(false, std::memory_order_release);
 
     printf("[*] Stopping GPU processing thread...\n");
     gpuProcessor.stop();
 
-    if (deviceManager)
-    {
-        deviceManager->stopDevices();
-        deviceManager.reset();
-    }
-
+    // ma_device_uninit stops the callbacks before we release their mapped output slots.
+    deviceManager.reset();
     outputQueue.reset();
-
-    if (upsampler)
-    {
-        upsampler->shutdown();
-        upsampler.reset();
-    }
+    upsampler.reset();
 
     initialized = false;
     printf("[+] Graceful shutdown complete.\n");

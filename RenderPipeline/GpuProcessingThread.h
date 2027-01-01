@@ -10,12 +10,10 @@
 
 struct GpuProcessingContext
 {
-    std::atomic<bool> *gpuReady = nullptr;
     VulkanUpsampler *upsampler = nullptr;
     FloatRingBuffer *inputRing = nullptr;
     OutputBufferQueue *outputQueue = nullptr;
     std::atomic<uint64_t> *processedInputFrames = nullptr;
-    std::atomic<uint64_t> *processedOutputFrames = nullptr;
     uint32_t inputSampleRate = 0;
     uint32_t outputSampleRate = 0;
     uint32_t channels = 0;
@@ -27,15 +25,15 @@ class GpuProcessingThread
 {
   public:
     explicit GpuProcessingThread(GpuProcessingContext *context);
-    ~GpuProcessingThread();
 
     void start();
     void stop();
+    [[nodiscard]] bool hasFailed() const noexcept { return failed.load(std::memory_order_acquire); }
 
   private:
-    void runLoop();
+    void runLoop(std::stop_token stopToken);
 
     GpuProcessingContext *context = nullptr;
-    std::atomic<bool> running{false};
-    std::thread thread;
+    std::atomic<bool> failed{false};
+    std::jthread thread;
 };

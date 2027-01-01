@@ -50,7 +50,7 @@ bool AudioDeviceManager::initializeCapture()
 #ifdef _WIN32
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
-    HANDLE threadHandle = (HANDLE)captureDevice.thread;
+    HANDLE threadHandle = static_cast<HANDLE>(captureDevice.thread);
     if (threadHandle && threadHandle != INVALID_HANDLE_VALUE)
     {
         if (!SetThreadPriority(threadHandle, THREAD_PRIORITY_TIME_CRITICAL))
@@ -112,29 +112,6 @@ bool AudioDeviceManager::initializePlayback()
     return true;
 }
 
-bool AudioDeviceManager::startDevices()
-{
-    if (!captureInitialized || !playbackInitialized)
-    {
-        return false;
-    }
-
-    if (ma_device_start(&captureDevice) != MA_SUCCESS)
-    {
-        printf("[!] Failed to start capture device\n");
-        return false;
-    }
-
-    if (ma_device_start(&playbackDevice) != MA_SUCCESS)
-    {
-        printf("[!] Failed to start playback device\n");
-        ma_device_stop(&captureDevice);
-        return false;
-    }
-
-    return true;
-}
-
 bool AudioDeviceManager::startCapture()
 {
     if (!captureInitialized)
@@ -177,24 +154,6 @@ bool AudioDeviceManager::stopPlayback()
     return ma_device_stop(&playbackDevice) == MA_SUCCESS;
 }
 
-void AudioDeviceManager::stopDevices()
-{
-    printf("[*] Stopping audio devices...\n");
-
-    if (captureInitialized)
-    {
-        ma_device_stop(&captureDevice);
-    }
-
-    if (playbackInitialized)
-    {
-        ma_device_stop(&playbackDevice);
-    }
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    printf("[+] Audio devices stopped\n");
-}
-
 void AudioDeviceManager::cleanup()
 {
     if (captureInitialized)
@@ -222,7 +181,7 @@ void AudioDeviceManager::capture_callback(ma_device *device, void *output, const
         return;
     }
 
-    if (!input) [[unlikely]]
+    if (!input || context->channels == 0) [[unlikely]]
     {
         return;
     }
@@ -230,8 +189,21 @@ void AudioDeviceManager::capture_callback(ma_device *device, void *output, const
     const auto *inputSamples = static_cast<const float *>(input);
     const uint32_t samples = frameCount * context->channels;
 
-    context->inputRing->push(inputSamples, samples);
+    const auto result = context->inputRing->push(inputSamples, samples);
+    if (result.acceptedSamples == 0) [[unlikely]]
+    {
+        if (context->rejectedInputFrames)
+        {
+            context->rejectedInputFrames->fetch_add(frameCount, std::memory_order_relaxed);
+        }
+        return;
+    }
     context->capturedInputFrames->fetch_add(frameCount, std::memory_order_relaxed);
+    if (result.overwrittenSamples && context->overwrittenInputFrames) [[unlikely]]
+    {
+        context->overwrittenInputFrames->fetch_add(result.overwrittenSamples / context->channels,
+                                                   std::memory_order_relaxed);
+    }
 }
 
 void AudioDeviceManager::playback_callback(ma_device *device, void *output, const void *input, ma_uint32 frameCount)
@@ -270,8 +242,7 @@ void AudioDeviceManager::playback_callback(ma_device *device, void *output, cons
     if (actualSamples < requiredSamples) [[unlikely]]
     {
         const uint32_t zeroFillSamples = requiredSamples - actualSamples;
-        const size_t remainingBytes = (requiredSamples - actualSamples) * sizeof(float);
-        std::memset(outputSamples + actualSamples, 0, remainingBytes);
+        std::memset(outputSamples + actualSamples, 0, zeroFillSamples * sizeof(float));
 
         if (context->zeroFillEvents)
         {

@@ -21,9 +21,6 @@
     <ClCompile Include="main.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="GpuUpsampler.h">
-      <Filter>Header Files</Filter>
-    </ClCompile>
     <ClCompile Include="VulkanUpsampler.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -44,6 +41,9 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="GpuUpsampler.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="miniaudio.h">
       <Filter>Header Files</Filter>
     </ClInclude>

@@ -1,5 +1,23 @@
 # AGENTS.md
 
+Use this file as the shared source of development instructions for Resona.
+
+## Working Agreements
+
+- State assumptions and surface alternative interpretations. If the requirements are ambiguous, ask before changing code.
+- Define success criteria first. For multi-step tasks, outline a short plan with verification points.
+- Implement only the requested behavior. Point out simpler options and avoid speculative abstractions or configuration.
+- Match the surrounding style. Avoid unrelated refactoring, formatting, and cleanup. Unless cleanup is requested, remove only code made obsolete by your changes.
+- Verify changes with the relevant builds, tests, or reproduction steps. Report what was checked and what remains unverified.
+- Leave rollbacks to the user. After a rollback, investigate the root cause rather than automatically reverting other changes.
+
+## Warnings And Documentation
+
+- Fix warnings in Resona code at the source rather than suppressing them. Leave third-party code and its warnings alone unless explicitly asked.
+- Keep explicit miniaudio and Vulkan version checks in `README.md`. Distinguish the installed Vulkan SDK from the GPU's supported API version.
+- Document how to reset or override buffer pressure and adaptive targets, including the available configuration options.
+- Keep this file current. Remove completed one-off tasks and obsolete guidance, but retain ongoing design constraints.
+
 ## Project Direction
 
 Resona is evolving from a GPU upsampler into a broader sound rendering engine.
@@ -8,6 +26,7 @@ Resona is evolving from a GPU upsampler into a broader sound rendering engine.
 - Support **Windows, Linux, Android, iOS, and macOS**
 - Keep the **input/output path robust and predictable**
 - Allow the **upsampler / renderer side** to evolve more aggressively as rendering features grow
+- Provide a simple UI for viewing input/output sources and configuring filter combinations and settings
 
 ## Architecture Priorities
 
@@ -64,8 +83,8 @@ The current codebase is moving toward a thin application entry point with explic
 
 ## Buffering And Drift Control Notes
 
-- Startup calibration should capture the initial output buffer level and use it as the adaptive baseline.
-- The fixed 15% bootstrap target is only a safety fallback before startup calibration is established.
+- At startup and after an underrun, capture the output buffer level when prebuffering completes, before playback starts.
+- Use the fixed 15% bootstrap target only until calibration. The submission planner and drift controller should then share the measured baseline.
 - Ongoing pressure / target behavior should be driven primarily by captured startup conditions and live drift telemetry, not by a permanently enforced fixed setpoint.
 - Reinitializing or overriding pressure / target state should remain an explicit runtime action so device restarts and diagnostics can reset the controller cleanly.
 
@@ -78,6 +97,7 @@ Important runtime signals:
 - minimum observed output buffer level
 - zero-fill event count
 - zero-fill sample count
+- dropped input frames, distinguishing rejected new frames from overwritten old frames
 - adaptive ratio drift relative to base ratio
 
 These metrics should guide tuning for device-specific drift behavior and underrun recovery.
@@ -91,7 +111,7 @@ When possible:
 
 ## Cleanup Guidance
 
-When identifying cleanup candidates:
+When cleanup is in scope:
 - remove completed, already-applied temporary code paths
 - remove pilot / proof-of-concept code once it is no longer used
 - prefer simplifying legacy synchronous or unused helper paths if the active architecture is async

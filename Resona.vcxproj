@@ -159,7 +159,6 @@
     <ClInclude Include="VulkanUpsampler.h" />
   </ItemGroup>
   <ItemGroup>
-    <None Include=".github\copilot-instructions.md" />
     <None Include="AGENTS.md" />
     <None Include="linear.comp" />
     <None Include="nearest.comp" />
